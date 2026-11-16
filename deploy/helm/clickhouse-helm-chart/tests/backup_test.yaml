@@ -1,0 +1,29 @@
+suite: Backup cronjob
+templates:
+  - backup-cronjob.yaml
+tests:
+  - it: incremental mode diffs against the latest full and takes a full past the cutoff
+    documentIndex: 3
+    set:
+      backup.incremental.fullEveryDays: 14
+    asserts:
+      - isKind:
+          of: CronJob
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: '--diff-from-remote="\$LATEST_FULL"'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: 'bash -s "\$POD" 14 <'
+
+  - it: disabling incremental restores the plain create_remote loop
+    documentIndex: 3
+    set:
+      backup.incremental.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: 'diff-from-remote'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: 'clickhouse-backup create_remote'

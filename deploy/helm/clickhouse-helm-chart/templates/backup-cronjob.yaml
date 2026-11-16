@@ -74,12 +74,41 @@ spec:
                     exit 1
                   fi
 
+                  {{- if .Values.backup.incremental.enabled }}
+                  # Runs inside the sidecar (alpine/busybox + bash). Names sort by timestamp:
+                  #   <pod>-full-<UTC ts> | <pod>-inc-<UTC ts>
+                  # A full is taken when the pod has none or the latest is older than
+                  # FULL_EVERY_DAYS; otherwise an incremental against that full, so a
+                  # restore needs the full plus one incremental, never a long chain.
+                  cat > /tmp/run-backup.sh <<'EOS'
+                  set -eu
+                  POD="$1"; DAYS="$2"
+                  TS=$(date -u +%Y%m%dT%H%M%SZ)
+                  CUTOFF=$(date -u -d "@$(( $(date +%s) - DAYS * 86400 ))" +%Y%m%dT%H%M%SZ)
+                  LATEST_FULL=$(clickhouse-backup list remote 2>/dev/null \
+                    | awk -v p="$POD-full-" 'index($1, p) == 1 { print $1 }' | sort | tail -1)
+                  if [ -z "$LATEST_FULL" ] || [ "${LATEST_FULL#"$POD"-full-}" \< "$CUTOFF" ]; then
+                    echo "full backup $POD-full-$TS"
+                    clickhouse-backup create_remote "$POD-full-$TS"
+                  else
+                    echo "incremental backup $POD-inc-$TS against $LATEST_FULL"
+                    clickhouse-backup create_remote --diff-from-remote="$LATEST_FULL" "$POD-inc-$TS"
+                  fi
+                  EOS
+                  {{- end }}
+
                   ERRORS=0
                   for POD in $PODS; do
                     echo "==> Triggering backup on $POD"
+                    {{- if .Values.backup.incremental.enabled }}
+                    kubectl exec -i -n "$NAMESPACE" "$POD" -c clickhouse-backup \
+                      -- bash -s "$POD" {{ .Values.backup.incremental.fullEveryDays | default 7 | int }} < /tmp/run-backup.sh \
+                      || { echo "Backup failed on $POD" >&2; ERRORS=$((ERRORS+1)); }
+                    {{- else }}
                     kubectl exec -n "$NAMESPACE" "$POD" -c clickhouse-backup \
                       -- clickhouse-backup create_remote \
                       || { echo "Backup failed on $POD" >&2; ERRORS=$((ERRORS+1)); }
+                    {{- end }}
                   done
 
                   exit $ERRORS

@@ -2,6 +2,7 @@ suite: Garage
 templates:
   - garage.yaml
   - garage-setup-hook.yaml
+  - garage-secret.yaml
 
 tests:
   - it: renders nothing when garage is disabled
@@ -30,14 +31,13 @@ tests:
           of: Service
         documentIndex: 3
 
-  - it: configmap embeds replication factor and rpc secret from values
+  - it: configmap embeds replication factor and secret placeholders, never the secrets
     templates:
       - garage.yaml
     set:
       garage.replicationFactor: 3
       garage.rpcSecret: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
       garage.adminToken: "unit-test-admin-token"
-      garage.metricsToken: "unit-test-metrics-token"
     documentIndex: 0
     asserts:
       - isKind:
@@ -47,13 +47,29 @@ tests:
           pattern: 'replication_factor = 3'
       - matchRegex:
           path: data["garage.toml"]
-          pattern: 'rpc_secret = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"'
+          pattern: 'rpc_secret = "__RPC_SECRET_REPLACE__"'
       - matchRegex:
           path: data["garage.toml"]
-          pattern: 'admin_token = "unit-test-admin-token"'
-      - matchRegex:
+          pattern: 'admin_token = "__ADMIN_TOKEN_REPLACE__"'
+      - notMatchRegex:
           path: data["garage.toml"]
-          pattern: 'metrics_token = "unit-test-metrics-token"'
+          pattern: 'deadbeef|unit-test-admin-token'
+
+  - it: values for rpc secret and admin token land in the Secret (base64), which the init container reads
+    templates:
+      - garage-secret.yaml
+    set:
+      garage.rpcSecret: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+      garage.adminToken: "unit-test-admin-token"
+    asserts:
+      - isKind:
+          of: Secret
+      - equal:
+          path: data.rpcSecret
+          value: ZGVhZGJlZWZkZWFkYmVlZmRlYWRiZWVmZGVhZGJlZWZkZWFkYmVlZmRlYWRiZWVmZGVhZGJlZWZkZWFkYmVlZg==
+      - equal:
+          path: data.adminToken
+          value: dW5pdC10ZXN0LWFkbWluLXRva2Vu
 
   - it: statefulset exposes s3, rpc, and admin ports
     templates:
@@ -201,27 +217,23 @@ tests:
           path: rules[0].verbs
           content: update
 
-  - it: setup job embeds bucket and admin token from values
+  - it: setup job provisions the configured bucket by exec into the garage pod
     templates:
       - garage-setup-hook.yaml
     set:
       garage.bucket: my-custom-bucket
-      garage.adminToken: unit-test-admin-token
     release:
       name: my-release
     documentIndex: 3
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: 'BUCKET="my-custom-bucket"'
+          pattern: 'provision_bucket "my-custom-bucket"\s+"my-custom-bucket-access"'
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: 'TOKEN="unit-test-admin-token"'
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: 'ADMIN="http://my-release-garage:3903"'
+          pattern: 'POD="my-release-clickhouse-installation-garage-0"'
 
-  - it: setup job wait-for-garage init container references the s3 service
+  - it: setup job waits for garage to be ready via kubectl exec, with no init container
     templates:
       - garage-setup-hook.yaml
     release:
@@ -229,5 +241,7 @@ tests:
     documentIndex: 3
     asserts:
       - matchRegex:
-          path: spec.template.spec.initContainers[0].command[2]
-          pattern: 'nc -z my-release-garage 3903'
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'until kubectl exec -n "\$\{NS\}" "\$\{POD\}" -- /garage status'
+      - isNull:
+          path: spec.template.spec.initContainers

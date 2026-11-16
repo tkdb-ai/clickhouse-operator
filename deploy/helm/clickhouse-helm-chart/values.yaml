@@ -139,8 +139,9 @@ settings:
 # Each user can set either `password` (plaintext, lands in values.yaml/git —
 # fine for throwaway users) or `password_secret_name` (name of an existing
 # Secret with a `password` key — preferred for anything real). `admin` gets
-# a k8s_secret_password pointing at the chart's own generated -admin secret
-# automatically if neither is set.
+# a password taken (valueFrom.secretKeyRef) from the chart's own generated
+# -admin secret automatically if neither is set. The old k8s_secret_password
+# key was removed in operator 0.27.4.
 adminPassword: '' # Leave empty to generate a random one
 users:
   default:
@@ -244,6 +245,57 @@ ch-ui:
       cpu: 50m
       memory: 128Mi
 
+# Object store — one provider-agnostic S3 connection
+# Wires the S3 disk/storage policy, an `s3()` endpoint (credential-free queries
+# against the data bucket) and the backup sidecar from a single block, so
+# switching providers never touches templates. Credentials are only ever read
+# from a Secret via from_env / secretKeyRef, never written into config.
+#
+#   provider: aws | garage | minio | seaweedfs | generic   (blank = bundled
+#   Garage when garage.enabled, else legacy backup.s3.*). Provider supplies
+#   defaults for region and path-style; override any of them below.
+#
+# Examples:
+#   AWS (IRSA / instance role):  provider: aws, region: eu-west-1,
+#                                credentials.useEnvironment: true
+#   AWS (static keys):           provider: aws, region: ..., credentials.existingSecret: aws-s3
+#   MinIO:                       provider: minio, endpoint: http://minio.storage:9000,
+#                                credentials.existingSecret: minio-creds
+#   SeaweedFS:                   provider: seaweedfs, endpoint: http://seaweedfs-s3.storage:8333, ...
+objectStore:
+  provider: ""
+  endpoint: ""            # blank for aws; required for other providers
+  region: ""              # blank = provider default
+  pathStyle: null         # null = provider default (aws false, others true)
+  # Buckets are named by role. Blank = "<bucketPrefix>database-backup" etc. (S3 names
+  # must be lowercase, so these are kebab-case). With no provider set, the legacy
+  # garage.bucket / garage.dataBucket / backup.s3.bucket names are used instead.
+  bucketPrefix: ""        # bucket names are global on AWS: e.g. "acme-prod-"
+  buckets:
+    databaseBackup: ""    # clickhouse-backup target (under backup.s3.path)
+    databaseDisk: ""      # S3 disk / storage policy
+    databaseData: ""      # source behind the credential-free s3() endpoint
+  storagePolicy: ""       # blank = garage.storagePolicy
+  credentials:
+    existingSecret: ""    # preferred: Secret in this namespace (e.g. from ExternalSecrets / the operator that made the bucket)
+    accessKeyKey: access-key-id
+    secretKeyKey: secret-access-key
+    accessKey: ""         # dev only: the chart creates <fullname>-objectstore from these
+    secretKey: ""
+    useEnvironment: false # AWS SDK credential chain (IRSA, instance profile); no keys wired
+  # Optional: create the buckets (disk, data, backup) with a per-driver Job.
+  # Idempotent; uses ADMIN credentials only for this Job, separate from the
+  # app credentials above. Not used for the bundled Garage (its hook does this).
+  #   aws/minio/seaweedfs/generic: aws-cli s3api create-bucket
+  #   garage: admin API v2 (adminSecret holds the admin token as secret key)
+  provisioning:
+    enabled: false
+    adminSecret: ""       # Secret with admin credentials
+    adminAccessKeyKey: access-key-id
+    adminSecretKeyKey: secret-access-key
+    serviceAccountName: ""  # aws + IRSA: SA allowed s3:CreateBucket, then adminSecret may be blank
+    image: ""             # blank = per-driver default (amazon/aws-cli, pinned)
+
 # Backup — clickhouse-backup sidecar (https://github.com/Altinity/clickhouse-backup)
 # Runs as a sidecar alongside ClickHouse, exposes a REST API on port 7171.
 # When garage.enabled=true, credentials are read automatically from the garage-backup secret.
@@ -262,7 +314,15 @@ backup:
     accessKey: ""         # Ignored when garage.enabled=true (credentials come from garage-backup secret)
     secretKey: ""
     forcePathStyle: true  # Required for non-AWS S3 (Garage, MinIO, etc.)
-  keepRemote: 7           # Number of remote backups to retain
+  keepRemote: 7           # Number of remote backups to retain; keep >= 2 * fullEveryDays
+                          # so a full survives alongside the incrementals that depend on it
+  # Incremental backups with a periodic full. Per pod: a full when none exists or the
+  # latest is older than fullEveryDays, otherwise an incremental against that full
+  # (--diff-from-remote). Names: <pod>-full-<ts> / <pod>-inc-<ts>. false = a full
+  # create_remote every run, as before.
+  incremental:
+    enabled: true
+    fullEveryDays: 7
   schedule: "0 2 * * *"  # Daily at 2am UTC
   resources:
     limits:

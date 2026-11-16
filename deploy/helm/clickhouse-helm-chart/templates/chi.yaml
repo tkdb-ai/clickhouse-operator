@@ -1,4 +1,7 @@
 {{- $podTemplate := default (dict) .Values.podTemplate -}}
+{{- $os := include "clickhouse.objectStore" . | fromJson -}}
+{{- $diskBucket := include "clickhouse.objectStoreBucket" (dict "root" . "role" "databaseDisk") -}}
+{{- $dataBucket := include "clickhouse.objectStoreBucket" (dict "root" . "role" "databaseData") -}}
 apiVersion: "clickhouse.altinity.com/v1"
 kind: "ClickHouseInstallation"
 metadata:
@@ -30,11 +33,23 @@ spec:
     
     users:
       {{- range $user, $config := .Values.users }}
-      {{- if and (eq $user "admin") (not $config.k8s_secret_password) (not $config.password) (not $config.password_secret_name) }}
-      {{ $user }}/k8s_secret_password: {{ printf "%s-admin/admin" (include "clickhouse.fullname" $) | quote }}
+      {{- /* operator >= 0.27.4 rejects the old k8s_secret_password key; use valueFrom/secretKeyRef */}}
+      {{- if hasKey $config "k8s_secret_password" }}
+      {{- fail (printf "users.%s.k8s_secret_password was removed in operator 0.27.4: use password_secret_name (a Secret with a 'password' key)" $user) }}
+      {{- end }}
+      {{- if and (eq $user "admin") (not $config.password) (not $config.password_secret_name) }}
+      {{ $user }}/password:
+        valueFrom:
+          secretKeyRef:
+            name: {{ printf "%s-admin" (include "clickhouse.fullname" $) | quote }}
+            key: admin
       {{- end }}
       {{- if $config.password_secret_name }}
-      {{ $user }}/k8s_secret_password: {{ printf "%s/password" $config.password_secret_name | quote }}
+      {{ $user }}/password:
+        valueFrom:
+          secretKeyRef:
+            name: {{ $config.password_secret_name | quote }}
+            key: password
       {{- end }}
       {{- range $key, $val := $config }}
       {{- if eq $key "password_secret_name" }}
@@ -61,15 +76,20 @@ spec:
       {{- if .Values.files }}
       {{- toYaml .Values.files | nindent 6 }}
       {{- end }}
-      {{- if .Values.garage.enabled }}
-      s3_garage.xml: |
+      {{- if and $os.provider $dataBucket }}
+      s3_objectstore.xml: |
         <clickhouse>
           <s3>
-            <garage_endpoint>
-              <endpoint>http://{{ .Release.Name }}-garage:3900/{{ .Values.garage.dataBucket }}/</endpoint>
-              <region>garage</region>
-              <use_environment_credentials>false</use_environment_credentials>
-            </garage_endpoint>
+            <objectstore_endpoint>
+              <endpoint>{{ include "clickhouse.objectStoreURL" (dict "os" $os "bucket" $dataBucket) }}</endpoint>
+              <region>{{ $os.region }}</region>
+              {{- if $os.useEnv }}
+              <use_environment_credentials>true</use_environment_credentials>
+              {{- else }}
+              <access_key_id from_env="S3_ACCESS_KEY_ID" />
+              <secret_access_key from_env="S3_SECRET_ACCESS_KEY" />
+              {{- end }}
+            </objectstore_endpoint>
           </s3>
         </clickhouse>
       {{- end }}
@@ -86,35 +106,38 @@ spec:
           </prometheus>
         </clickhouse>
       {{- end }}
-      {{- if .Values.garage.enabled }}
+      {{- if and $os.provider $diskBucket }}
       storage_config.xml: |
         <clickhouse>
           <storage_configuration>
             <disks>
-              <!-- Credentials come from the garage-backup secret (created by the
-                   post-install hook with the real GK-prefixed key) and are injected
-                   into the pod via podTemplate.extraEnv; from_env resolves them at
-                   clickhouse-server startup. skip_access_check avoids a chicken-and-egg
-                   failure when clickhouse starts before the hook has granted bucket
-                   permissions. -->
+              <!-- Credentials come from the Secret named by objectStore.credentials
+                   (or the bundled Garage secret) and are injected as S3_ACCESS_KEY_ID /
+                   S3_SECRET_ACCESS_KEY; from_env resolves them at startup.
+                   skip_access_check avoids a chicken-and-egg failure when clickhouse
+                   starts before bucket permissions exist (bundled Garage hook). -->
               <s3_disk>
                 <type>s3</type>
-                <endpoint>http://{{ .Release.Name }}-garage:3900/{{ .Values.garage.bucket }}/</endpoint>
+                <endpoint>{{ include "clickhouse.objectStoreURL" (dict "os" $os "bucket" $diskBucket) }}</endpoint>
+                {{- if $os.useEnv }}
+                <use_environment_credentials>true</use_environment_credentials>
+                {{- else }}
                 <access_key_id from_env="S3_ACCESS_KEY_ID" />
                 <secret_access_key from_env="S3_SECRET_ACCESS_KEY" />
-                <region>garage</region>
+                {{- end }}
+                <region>{{ $os.region }}</region>
                 <skip_access_check>1</skip_access_check>
-                <use_path_style_url>1</use_path_style_url>
+                <use_path_style_url>{{ ternary 1 0 $os.pathStyle }}</use_path_style_url>
               </s3_disk>
             </disks>
             <policies>
-              <{{ .Values.garage.storagePolicy }}>
+              <{{ .Values.objectStore.storagePolicy | default .Values.garage.storagePolicy }}>
                 <volumes>
                   <main>
                     <disk>s3_disk</disk>
                   </main>
                 </volumes>
-              </{{ .Values.garage.storagePolicy }}>
+              </{{ .Values.objectStore.storagePolicy | default .Values.garage.storagePolicy }}>
             </policies>
           </storage_configuration>
         </clickhouse>
@@ -136,7 +159,7 @@ spec:
           </named_collections>
         </clickhouse>
       {{- end }}
-      {{- if and (not .Values.files) (not .Values.monitoring.enabled) (not .Values.garage.enabled) (not .Values.namedCollections) }}
+      {{- if and (not .Values.files) (not .Values.monitoring.enabled) (not $os.provider) (not .Values.namedCollections) }}
       {}
       {{- end }}
 
@@ -227,17 +250,17 @@ spec:
                 - name: CLICKHOUSE_ALWAYS_RUN_INITDB_SCRIPTS
                   value: "true"
                 {{- end }}
-                {{- if .Values.garage.enabled }}
+                {{- if and $os.provider $os.secretName }}
                 - name: S3_ACCESS_KEY_ID
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-garage-backup
-                      key: access-key-id
+                      name: {{ $os.secretName }}
+                      key: {{ $os.accessKeyKey }}
                 - name: S3_SECRET_ACCESS_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-garage-backup
-                      key: secret-access-key
+                      name: {{ $os.secretName }}
+                      key: {{ $os.secretKeyKey }}
                 {{- end }}
                 {{- if $podTemplate.extraEnv }}
                 {{- toYaml $podTemplate.extraEnv | nindent 16 }}
@@ -275,19 +298,17 @@ spec:
                 - name: BACKUPS_TO_KEEP_REMOTE
                   value: {{ .Values.backup.keepRemote | quote }}
                 - name: S3_BUCKET
-                  value: {{ .Values.backup.s3.bucket | quote }}
+                  value: {{ include "clickhouse.objectStoreBucket" (dict "root" . "role" "databaseBackup") | quote }}
                 - name: S3_PATH
                   value: {{ .Values.backup.s3.path | quote }}
+                {{- if $os.endpoint }}
                 - name: S3_ENDPOINT
-                  {{- if .Values.garage.enabled }}
-                  value: "http://{{ .Release.Name }}-garage:3900"
-                  {{- else }}
-                  value: {{ .Values.backup.s3.endpoint | quote }}
-                  {{- end }}
+                  value: {{ $os.endpoint | quote }}
+                {{- end }}
                 - name: S3_REGION
-                  value: {{ .Values.backup.s3.region | quote }}
+                  value: {{ $os.region | quote }}
                 - name: S3_FORCE_PATH_STYLE
-                  value: {{ .Values.backup.s3.forcePathStyle | quote }}
+                  value: {{ $os.pathStyle | quote }}
                 - name: CLICKHOUSE_USERNAME
                   value: "admin"
                 - name: CLICKHOUSE_PASSWORD
@@ -295,28 +316,17 @@ spec:
                     secretKeyRef:
                       name: {{ include "clickhouse.fullname" . }}-admin
                       key: admin
-                {{- if .Values.garage.enabled }}
+                {{- if $os.secretName }}
                 - name: S3_ACCESS_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-garage-backup
-                      key: access-key-id
+                      name: {{ $os.secretName }}
+                      key: {{ $os.accessKeyKey }}
                 - name: S3_SECRET_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-garage-backup
-                      key: secret-access-key
-                {{- else }}
-                - name: S3_ACCESS_KEY
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-backup
-                      key: S3_ACCESS_KEY
-                - name: S3_SECRET_KEY
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-backup
-                      key: S3_SECRET_KEY
+                      name: {{ $os.secretName }}
+                      key: {{ $os.secretKeyKey }}
                 {{- end }}
               {{- if .Values.backup.resources }}
               resources:

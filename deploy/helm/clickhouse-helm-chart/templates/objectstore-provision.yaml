@@ -1,0 +1,6 @@
+{{- $os := include "clickhouse.objectStore" . | fromJson -}}
+{{- $p := default (dict) .Values.objectStore.provisioning -}}
+{{- if and $p.enabled $os.provider (not $os.bundled) }}
+{{- $d := include (printf "clickhouse.objectStore.driver.%s" $os.provider) . | fromJson }}
+{{- include "clickhouse.objectStoreProvisionJob" (dict "root" . "os" $os "image" ($p.image | default $d.image) "script" (include (printf "clickhouse.objectStore.driver.%s.script" $os.provider) .)) }}
+{{- end }}
