@@ -19,6 +19,15 @@ CHI = os.environ.get("CHI", "demo")
 RELEASE = os.environ.get("RELEASE", "demo")
 CLUSTER = os.environ.get("CLUSTER", "main")       # the chart always names it "main"
 KEEPER_CHK = os.environ.get("KEEPER_CHK", f"{CHI}-keeper")
+KEEPER_MIN = int(os.environ.get("KEEPER_MIN", "3"))
+# Queries go from ch-client through the CHI Service by default. To test a cluster
+# without the demo client, point at a server pod instead, e.g.
+#   CLIENT_POD=chi-demo-main-0-0-0 CLIENT_CONTAINER=clickhouse CLIENT_HOST=localhost
+CLIENT_POD = os.environ.get("CLIENT_POD", "ch-client")
+CLIENT_CONTAINER = os.environ.get("CLIENT_CONTAINER", "")
+CLIENT_HOST = os.environ.get("CLIENT_HOST", f"clickhouse-{CHI}")
+CLIENT_USER = os.environ.get("CLIENT_USER", "demo")
+CLIENT_PASSWORD = os.environ.get("CLIENT_PASSWORD", "demo")
 
 
 def kubectl(*args: str, stdin: str | None = None) -> str:
@@ -29,11 +38,18 @@ def kubectl(*args: str, stdin: str | None = None) -> str:
 
 def ch(sql: str) -> str:
     """Query through the load-balanced Service, as an application would."""
+    container = ["-c", CLIENT_CONTAINER] if CLIENT_CONTAINER else []
     return kubectl(
-        "exec", "-i", "ch-client", "--", "clickhouse-client",
-        "--host", f"clickhouse-{CHI}", "--user", "demo", "--password", "demo",
+        "exec", "-i", CLIENT_POD, *container, "--", "clickhouse-client",
+        "--host", CLIENT_HOST, "--user", CLIENT_USER, "--password", CLIENT_PASSWORD,
         "--format", "TSV", "-q", sql,
     ).strip()
+
+
+def require_trips() -> None:
+    """The data tests need the taxi data from scripts/03-load-data.sh."""
+    if ch("SELECT count() FROM system.tables WHERE database = 'demo' AND name = 'trips_local'") != "1":
+        pytest.skip("demo.trips_local not found: run scripts/03-load-data.sh")
 
 
 def rows(sql: str) -> list[list[str]]:
@@ -90,12 +106,13 @@ def test_clickhouse_sees_the_same_topology_as_kubernetes(layout):
 def test_keeper_quorum_has_one_leader():
     pods = kubectl("get", "pods", "-l", f"clickhouse-keeper.altinity.com/chk={KEEPER_CHK}",
                    "-o", "jsonpath={.items[*].metadata.name}").split()
-    assert len(pods) >= 3
+    assert len(pods) >= KEEPER_MIN
     (zk_ok,) = rows("SELECT count() > 0 FROM system.zookeeper WHERE path = '/'")[0]
     assert zk_ok == "1"
 
 
 def test_every_replica_of_a_shard_holds_the_same_rows():
+    require_trips()
     per_replica = rows(
         "SELECT getMacro('shard'), getMacro('replica'), count() "
         f"FROM clusterAllReplicas({CLUSTER}, demo.trips_local) GROUP BY 1, 2"
@@ -108,6 +125,7 @@ def test_every_replica_of_a_shard_holds_the_same_rows():
 
 
 def test_distributed_total_equals_sum_of_shards():
+    require_trips()
     total = int(ch("SELECT count() FROM demo.trips"))
     per_shard = sum(int(n) for _, n in rows("SELECT _shard_num, count() FROM demo.trips GROUP BY 1"))
     assert total == per_shard > 0
@@ -123,6 +141,7 @@ def test_replication_is_healthy():
 
 
 def test_insert_is_readable_through_the_service():
+    require_trips()
     marker = 4_000_000_000 + uuid.uuid4().int % 100_000_000   # above every real trip_id
     ch(
         "INSERT INTO demo.trips (trip_id, pickup_datetime, dropoff_datetime, passenger_count, "
