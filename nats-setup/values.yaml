@@ -1,0 +1,24 @@
+# Helm values for the NATS chart (nats/nats), used by ./nats.sh setup.
+# Storage class / size are passed with --set from nats.sh (STORAGE_CLASS, JS_SIZE)
+# so they can be changed without editing this file.
+config:
+  jetstream:
+    enabled: true
+    fileStore:
+      enabled: true
+      dir: /data
+      pvc:
+        enabled: true
+        size: 5Gi
+    memoryStore:
+      enabled: false
+
+  # HTTP monitoring endpoint (/varz, /connz, /subsz, /jsz) -- nats.sh monitor uses it.
+  monitor:
+    enabled: true
+    port: 8222
+
+# nats-box: a pod with the nats CLI, curl and jq. nats.sh runs all NATS
+# commands from here, so nothing has to be installed on your machine.
+natsBox:
+  enabled: true
