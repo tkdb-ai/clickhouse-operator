@@ -19,6 +19,7 @@ If you are preparing for a real-world deployment.
 
 ### 📚 Full Table of Contents
 *   [Architecture Overview](./architecture.md)
+*   [Backup and Restore (experimental)](./backup.md)
 *   [Add Replication to CHI](./chi_update_add_replication.md)
 *   [Update ClickHouse Version](./chi_update_clickhouse_version.md)
 *   [Storage Explained](./storage.md)
