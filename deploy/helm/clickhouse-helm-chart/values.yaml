@@ -256,13 +256,22 @@ backup:
     pullPolicy: IfNotPresent
   s3:
     bucket: "clickhouse"
-    path: "clickhouse-backup/"
-    endpoint: ""          # Leave empty to auto-use Garage when garage.enabled=true
+    # Per-replica prefix (ClickHouse macros). Each replica backs up its own tables
+    # (non-replicated tables only exist on one replica) and keeps its own
+    # keepRemote history; without it, replicas share one retention window and
+    # delete each other's backups.
+    path: "clickhouse-backup/{shard}/{replica}/"
+    endpoint: ""          # Empty = bundled Garage when garage.enabled=true; set it to use any other S3
     region: "garage"
-    accessKey: ""         # Ignored when garage.enabled=true (credentials come from garage-backup secret)
+    # Existing Secret with keys S3_ACCESS_KEY / S3_SECRET_KEY. Takes precedence
+    # over accessKey/secretKey and over the bundled Garage's key.
+    existingSecret: ""
+    accessKey: ""         # Used only when existingSecret is empty and endpoint points outside the bundled Garage
     secretKey: ""
     forcePathStyle: true  # Required for non-AWS S3 (Garage, MinIO, etc.)
-  keepRemote: 7           # Number of remote backups to retain
+  keepRemote: 7           # Number of remote backups to retain, per replica
+  keepLocal: -1           # -1 = delete the local copy after upload; 0 = keep all (fills the data disk)
+  allowEmpty: true        # Don't fail on a replica that has no tables of its own
   schedule: "0 2 * * *"  # Daily at 2am UTC
   resources:
     limits:

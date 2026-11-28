@@ -1,0 +1,90 @@
+suite: Backup (clickhouse-backup sidecar, secret, cronjob)
+templates:
+  - chi.yaml
+  - backup-secret.yaml
+  - backup-cronjob.yaml
+release:
+  name: ch1
+set:
+  backup.enabled: true
+  fullnameOverride: ch1-ci
+
+tests:
+  # --- destination + credentials ---------------------------------------------
+  - it: uses the bundled Garage and its generated key by default
+    template: chi.yaml
+    set:
+      garage.enabled: true
+    asserts:
+      - contains:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].env
+          content: { name: S3_ENDPOINT, value: "http://ch1-garage:3900" }
+      - contains:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].env
+          content:
+            name: S3_ACCESS_KEY
+            valueFrom: { secretKeyRef: { name: ch1-ci-garage-backup, key: access-key-id } }
+
+  - it: an explicit endpoint wins over the bundled Garage
+    template: chi.yaml
+    set:
+      garage.enabled: true
+      backup.s3.endpoint: http://objstore-garage.crunchy-postgres.svc:3900
+      backup.s3.existingSecret: ch1-backup-s3
+    asserts:
+      - contains:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].env
+          content: { name: S3_ENDPOINT, value: "http://objstore-garage.crunchy-postgres.svc:3900" }
+      - contains:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].env
+          content:
+            name: S3_SECRET_KEY
+            valueFrom: { secretKeyRef: { name: ch1-backup-s3, key: S3_SECRET_KEY } }
+
+  - it: existingSecret is not overridden by a chart-built secret
+    template: backup-secret.yaml
+    set:
+      garage.enabled: true
+      backup.s3.endpoint: http://example:9000
+      backup.s3.existingSecret: ch1-backup-s3
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: external endpoint without existingSecret renders the chart's backup secret
+    template: backup-secret.yaml
+    set:
+      garage.enabled: true
+      backup.s3.endpoint: http://example:9000
+      backup.s3.accessKey: ak
+      backup.s3.secretKey: sk
+    asserts:
+      - hasDocuments: { count: 1 }
+      - equal: { path: stringData.S3_ACCESS_KEY, value: ak }
+
+  # --- retention / per-replica behaviour --------------------------------------
+  - it: each replica gets its own S3 prefix, local copies are pruned, empty replicas don't fail
+    template: chi.yaml
+    asserts:
+      - contains:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].env
+          content: { name: S3_PATH, value: "clickhouse-backup/{shard}/{replica}/" }
+      - contains:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].env
+          content: { name: BACKUPS_TO_KEEP_LOCAL, value: "-1" }
+      - contains:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].env
+          content: { name: ALLOW_EMPTY_BACKUPS, value: "true" }
+
+  - it: cronjob does not retry (a retry re-backs-up every replica)
+    template: backup-cronjob.yaml
+    documentSelector: { path: kind, value: CronJob }
+    asserts:
+      - equal: { path: spec.jobTemplate.spec.backoffLimit, value: 0 }
+      - equal: { path: spec.jobTemplate.spec.template.spec.restartPolicy, value: Never }
+
+  - it: sidecar makes ClickHouse own the data dir so restored parts are readable
+    template: chi.yaml
+    asserts:
+      - matchRegex:
+          path: spec.templates.podTemplates[0].spec.containers[?(@.name == "clickhouse-backup")].command[2]
+          pattern: '^chown 101:101 /var/lib/clickhouse && exec /bin/clickhouse-backup server$'

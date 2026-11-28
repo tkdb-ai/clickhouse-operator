@@ -1,0 +1,26 @@
+# Values for the ClickHouse release (deploy/helm/clickhouse-helm-chart) that send
+# clickhouse-backup to the garage-setup Garage (objstore in crunchy-postgres)
+# instead of the Garage bundled with the chart.
+#
+#   ./setup-garage-s3.sh clickhouse        # bucket, key, NetworkPolicy, Secret
+#   helm upgrade ch1 ../deploy/helm/clickhouse-helm-chart -n clickhouse \
+#     -f clickhouse-backup-values.yaml
+#
+# Bucket/Secret names must match CH_BUCKET / CH_SECRET in setup-garage-s3.sh.
+backup:
+  s3:
+    endpoint: http://objstore-garage.crunchy-postgres.svc:3900
+    bucket: clickhouse-backups
+    existingSecret: ch1-clickhouse-installation-backup-s3
+    # one prefix per replica: clickhouse-backup/<shard>/<replica>/<backup-name>/
+    path: "clickhouse-backup/{shard}/{replica}/"
+  keepRemote: 7      # per replica
+  keepLocal: -1      # drop the local copy once uploaded
+  schedule: "0 2 * * *"
+
+# ch1 runs with these today (they were changed on the live CHI outside Helm).
+# Restated here so an upgrade doesn't reset them to the chart defaults
+# (limits 1 CPU / 4Gi).
+resources:
+  limits:   { cpu: "4", memory: 16Gi }
+  requests: { cpu: "1", memory: 4Gi }

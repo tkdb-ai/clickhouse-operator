@@ -67,3 +67,32 @@ Returns N random hex characters, stable across template re-renders within a rele
     {{- end }}
     {{- $result | trunc . }}
 {{- end }}
+
+{{/*
+Where clickhouse-backup uploads to. An explicit backup.s3.endpoint always wins
+(e.g. an external Garage/MinIO/AWS); otherwise the bundled Garage when enabled.
+*/}}
+{{- define "clickhouse.backupEndpoint" -}}
+{{- if .Values.backup.s3.endpoint -}}
+{{- .Values.backup.s3.endpoint -}}
+{{- else if .Values.garage.enabled -}}
+http://{{ .Release.Name }}-garage:3900
+{{- end -}}
+{{- end }}
+
+{{/*
+Which Secret/keys hold the backup S3 credentials, as JSON {secret, accessKey, secretKey}:
+  1. backup.s3.existingSecret (keys S3_ACCESS_KEY / S3_SECRET_KEY)
+  2. the bundled Garage's generated key, when backing up to the bundled Garage
+  3. the chart's own <fullname>-backup Secret built from backup.s3.accessKey/secretKey
+*/}}
+{{- define "clickhouse.backupCredentials" -}}
+{{- $fullname := include "clickhouse.fullname" . -}}
+{{- if .Values.backup.s3.existingSecret -}}
+{{- dict "secret" .Values.backup.s3.existingSecret "accessKey" "S3_ACCESS_KEY" "secretKey" "S3_SECRET_KEY" | toJson -}}
+{{- else if and .Values.garage.enabled (not .Values.backup.s3.endpoint) -}}
+{{- dict "secret" (printf "%s-garage-backup" $fullname) "accessKey" "access-key-id" "secretKey" "secret-access-key" | toJson -}}
+{{- else -}}
+{{- dict "secret" (printf "%s-backup" $fullname) "accessKey" "S3_ACCESS_KEY" "secretKey" "S3_SECRET_KEY" | toJson -}}
+{{- end -}}
+{{- end }}

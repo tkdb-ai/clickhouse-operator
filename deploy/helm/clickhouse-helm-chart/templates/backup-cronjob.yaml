@@ -50,10 +50,15 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
+      # No retries: a retry re-runs create_remote on EVERY replica, so one failing
+      # replica used to produce up to 7 extra backups a night and push real
+      # history out of the keepRemote window. A failed night shows up as a failed
+      # Job instead; the next night runs normally.
+      backoffLimit: 0
       template:
         spec:
           serviceAccountName: {{ include "clickhouse.fullname" . }}-backup-job
-          restartPolicy: OnFailure
+          restartPolicy: Never
           containers:
             - name: backup-trigger
               image: bitnami/kubectl:latest

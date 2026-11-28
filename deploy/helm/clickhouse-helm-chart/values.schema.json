@@ -269,6 +269,8 @@
                     "x-form": { "group": "Add-ons", "order": 2 }
                 },
                 "keepRemote": { "type": "integer", "minimum": 0 },
+                "keepLocal": { "type": "integer", "minimum": -1 },
+                "allowEmpty": { "type": "boolean" },
                 "schedule": { "type": "string" },
                 "s3": {
                     "type": "object",
@@ -280,6 +282,7 @@
                         "region": { "type": "string" },
                         "accessKey": { "type": "string" },
                         "secretKey": { "type": "string" },
+                        "existingSecret": { "type": "string" },
                         "forcePathStyle": { "type": "boolean" }
                     }
                 }

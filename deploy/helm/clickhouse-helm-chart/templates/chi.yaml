@@ -259,7 +259,10 @@ spec:
             - name: clickhouse-backup
               image: {{ printf "%s:%s" .Values.backup.image.repository .Values.backup.image.tag }}
               imagePullPolicy: {{ .Values.backup.image.pullPolicy }}
-              command: ["bash", "-xc", "/bin/clickhouse-backup server"]
+              # clickhouse-backup gives restored files the owner of /var/lib/clickhouse.
+              # The volume root is created as root (fsGroup only sets the group), so
+              # without this restores fail with "Permission denied" for ClickHouse (uid 101).
+              command: ["bash", "-xc", "chown 101:101 /var/lib/clickhouse && exec /bin/clickhouse-backup server"]
               ports:
                 - name: backup-rest
                   containerPort: 7171
@@ -274,16 +277,20 @@ spec:
                   value: "s3"
                 - name: BACKUPS_TO_KEEP_REMOTE
                   value: {{ .Values.backup.keepRemote | quote }}
+                # -1 = delete the local copy once it has been uploaded; 0 = keep forever
+                - name: BACKUPS_TO_KEEP_LOCAL
+                  value: {{ .Values.backup.keepLocal | default -1 | quote }}
+                # A replica with no tables of its own must not fail the nightly run.
+                - name: ALLOW_EMPTY_BACKUPS
+                  value: {{ .Values.backup.allowEmpty | default true | quote }}
                 - name: S3_BUCKET
                   value: {{ .Values.backup.s3.bucket | quote }}
+                # Can use ClickHouse macros ({shard}, {replica}, ...) so each replica gets
+                # its own prefix and its own retention.
                 - name: S3_PATH
                   value: {{ .Values.backup.s3.path | quote }}
                 - name: S3_ENDPOINT
-                  {{- if .Values.garage.enabled }}
-                  value: "http://{{ .Release.Name }}-garage:3900"
-                  {{- else }}
-                  value: {{ .Values.backup.s3.endpoint | quote }}
-                  {{- end }}
+                  value: {{ include "clickhouse.backupEndpoint" . | quote }}
                 - name: S3_REGION
                   value: {{ .Values.backup.s3.region | quote }}
                 - name: S3_FORCE_PATH_STYLE
@@ -295,29 +302,17 @@ spec:
                     secretKeyRef:
                       name: {{ include "clickhouse.fullname" . }}-admin
                       key: admin
-                {{- if .Values.garage.enabled }}
+                {{- $cred := include "clickhouse.backupCredentials" . | fromJson }}
                 - name: S3_ACCESS_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-garage-backup
-                      key: access-key-id
+                      name: {{ $cred.secret }}
+                      key: {{ $cred.accessKey }}
                 - name: S3_SECRET_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-garage-backup
-                      key: secret-access-key
-                {{- else }}
-                - name: S3_ACCESS_KEY
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-backup
-                      key: S3_ACCESS_KEY
-                - name: S3_SECRET_KEY
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ include "clickhouse.fullname" . }}-backup
-                      key: S3_SECRET_KEY
-                {{- end }}
+                      name: {{ $cred.secret }}
+                      key: {{ $cred.secretKey }}
               {{- if .Values.backup.resources }}
               resources:
                 {{- toYaml .Values.backup.resources | nindent 16 }}
